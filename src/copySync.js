@@ -3,6 +3,10 @@
 // store), `whole` (that save is a whole replacement), `sent` (mark of a text whose `put` has not answered), `since` (the first save that
 // is not in the store) and `late` (the store did not take it at the first try, so its sender may have been told "saved").
 // A text with such saves is set aside before it is replaced here, and then kept in the store.
+// A whole replacement is also noted before it is written: `before` (the text it replaces, empty without a local copy) stays until `changed`
+// came. Without that call the process was killed in between (or the write failed). If the copy differs from `before`, both texts go to `hold`
+// in the note, and each stays there until the store has it: the row may still hold the same text when `keep` is asked, and then `keep` stores
+// nothing.
 import { createHash } from 'node:crypto';
 
 const OK = { ok: true };
@@ -46,9 +50,49 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
         return out;
     };
 
+    // Keys whose whole replacement this process announced and has not heard of since.
+    const replacements = new Set();
+
     const noteOf = (key) => files.note(key) || {};
     const keep = (key, note) => files.setNote(key, Object.fromEntries(Object.entries(note).filter(([, x]) => x !== undefined && x !== null && x !== false)));
 
+    // The note, with an announced replacement judged; the caller writes it, so that one write drops `before` and notes what follows from it.
+    // `bySave`: called from `changed`. A replacement of this process is then the one that was written, or one whose write failed.
+    const judged = (key, bySave) => {
+        const own = replacements.delete(key);
+        const note = noteOf(key);
+        const { before } = note;
+        if (before === undefined) return note;
+        delete note.before;
+        if (own && bySave) return note;
+        const local = files.read(key);
+        if (local && content(local.text) === content(before)) return note; // nothing was replaced
+        const hold = [...(note.hold ?? [])];
+        if (parseRecord(before)) hold.push({ text: before });
+        if (local && parseRecord(local.text)) {
+            // Not a whole replacement: whether it was written cannot be told for sure, so it must not win over another server's save.
+            hold.push({ text: local.text, restored: true });
+            note.since ??= Date.now();
+            note.dirty = true;
+        }
+        if (hold.length) note.hold = hold;
+        return note;
+    };
+    // Brings the held texts into the store. One that the row holds stays: the replaced one until the row has changed, the restored one only
+    // while a put is still to come.
+    const sendHeld = async (key) => {
+        for (const { text, restored } of noteOf(key).hold ?? []) {
+            const row = await store.get(key);
+            if (row && content(row.text) === content(text)) {
+                if (!restored || noteOf(key).dirty) continue;
+            } else {
+                await store.keep(key, `restore.${createHash('sha256').update(text).digest('hex')}`, text);
+            }
+            const note = noteOf(key);
+            const hold = (note.hold ?? []).filter((x) => x.text !== text || x.restored !== restored);
+            keep(key, { ...note, hold: hold.length ? hold : undefined });
+        }
+    };
     // Puts the local text aside before it is replaced. At once and on disk: nothing can come in between, a restart does not lose it.
     const setAside = (key) => {
         const local = files.read(key);
@@ -56,6 +100,7 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
     };
     // Brings what was set aside into the store, as kept rows; the file goes only when the store has answered.
     const sendAside = async (key) => {
+        if (noteOf(key).hold) await sendHeld(key);
         for (let list; (list = files.asides?.(key) ?? []).length;) { // again until none came meanwhile
             for (const { name, text } of list) {
                 await store.keep(key, name, text);
@@ -91,6 +136,10 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
                     delete note.since;
                     delete note.late;
                     keep(key, note);
+                    if (note.hold) {
+                        covered = st.waiters.splice(0); // a save that comes from here on is not answered by this one
+                        await sendAside(key).catch(() => {});
+                    }
                     return end(OK);
                 }
                 keep(key, note);
@@ -125,6 +174,7 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
                 }
                 delete after.late;
                 keep(key, after);
+                if (after.hold) await sendAside(key).catch(() => {}); // the row changed, so the replaced text can be kept now
                 return end(OK);
             }
             // Refused, so nothing was saved: somebody else saved in between.
@@ -148,7 +198,7 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
             if (!parseRecord(held.text)) return end(UNREADABLE);
             if (after.late || !(Date.now() - after.since < LATE_MS)) setAside(key); // a sender may have been told that it was saved
             files.write(key, held.text);
-            keep(key, { v: held.version });
+            keep(key, { v: held.version, hold: noteOf(key).hold });
             covered.push(...st.waiters.splice(0));
             await sendAside(key).catch(() => {}); // else at the next send
             try {
@@ -180,8 +230,10 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
     };
 
     const check = async (key, st) => {
+        // Left by a killed or failed replacement: a running one has no step at which this could come in between.
+        if (noteOf(key).before !== undefined) keep(key, judged(key, false));
         // The copy is gone (moved away by hand): its note says nothing about a copy made in its place, which must never replace the stored one unseen.
-        if (files.note(key) && !files.read(key)) files.setNote(key, {});
+        if (files.note(key) && !files.read(key)) keep(key, { hold: files.note(key).hold });
         await sendAside(key).catch(() => {});
         for (;;) {
             const flushed = await flush(key, st);
@@ -220,7 +272,7 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
                     // A copy from the time without versions, or a store that went back: nobody knows whether the store ever had this copy.
                     if (unknown || revisionOf(note.v) > revisionOf(head.version)) setAside(key);
                     files.write(key, got.text);
-                    keep(key, { v: got.version });
+                    keep(key, { v: got.version, hold: noteOf(key).hold });
                     await sendAside(key).catch(() => {});
                     return OK;
                 }
@@ -248,7 +300,7 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
         },
         // After a save of the copy. The note is written before this returns.
         changed: (key, { whole = false } = {}) => {
-            const note = noteOf(key);
+            const note = judged(key, true);
             if (!note.dirty) note.since = Date.now();
             note.dirty = true;
             if (whole) note.whole = true;
@@ -262,7 +314,11 @@ export const createCopySync = ({ store, files, log = () => {} }) => {
         // Before a whole replacement (a restore) is written over the local copy: saves that the store does not have yet are kept.
         replacing: (key) => {
             if (noteOf(key).dirty) setAside(key);
+            const note = judged(key, false);
+            // Noted also without a local copy (as empty, which is never held or written): what the replacement writes must stay findable.
+            keep(key, { ...note, before: files.read(key)?.text ?? '' });
+            replacements.add(key);
         },
-        unsent: (key) => !!files.note(key)?.dirty || !!files.asides?.(key).length,
+        unsent: (key) => !!files.note(key)?.dirty || !!files.note(key)?.hold || !!files.asides?.(key).length,
     };
 };
